@@ -75,6 +75,7 @@ struct SettingsData {
 #[derive(Clone)]
 struct FilterGroupCandidate {
     group_name: String,
+    label: String,
     filter_line_idx: usize,
 }
 
@@ -468,10 +469,20 @@ fn find_groups_missing_robot_filter(content: &str) -> Vec<FilterGroupCandidate> 
                 if !after.contains('🤖') {
                     candidates.push(FilterGroupCandidate {
                         group_name: gname.clone(),
+                        label: gname.clone(),
                         filter_line_idx: idx,
                     });
                 }
             }
+        }
+    }
+
+    for i in 0..candidates.len() {
+        let name_i = candidates[i].group_name.clone();
+        let dup_count = candidates.iter().filter(|c| c.group_name == name_i).count();
+        if dup_count > 1 {
+            let line_num = candidates[i].filter_line_idx + 1;
+            candidates[i].label = format!("{name_i} (стр. {line_num})");
         }
     }
 
@@ -567,28 +578,28 @@ unsafe extern "system" fn filter_picker_proc(hwnd: HWND, msg: u32, w: WPARAM, l:
                 0,
                 0,
                 0,
-                [16, 12, 460, 22],
+                [16, 10, 460, 22],
                 state.ui_font,
             );
 
             ctx.chk_hwnds.clear();
-            let mut y = 42i32;
+            let mut y = 36i32;
             for (i, cand) in ctx.candidates.iter().enumerate() {
                 let chk = create_ctl(
                     hwnd,
                     "BUTTON",
-                    &cand.group_name,
+                    &cand.label,
                     (BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
                     0,
                     ID_CHK_BASE + i,
-                    [20, y, 450, 26],
+                    [20, y, 450, 22],
                     state.ui_font,
                 );
                 ctx.chk_hwnds.push(chk);
-                y += 30;
+                y += 25;
             }
 
-            let btn_y = y.max(80) + 10;
+            let btn_y = y.max(70) + 10;
             create_ctl(
                 hwnd,
                 "BUTTON",
@@ -648,7 +659,7 @@ unsafe extern "system" fn filter_picker_proc(hwnd: HWND, msg: u32, w: WPARAM, l:
                         if SendMessageW(chk, BM_GETCHECK, 0, 0) == BST_CHECKED as isize {
                             if let Some(cand) = ctx.candidates.get(i) {
                                 selected_lines.push(cand.filter_line_idx);
-                                selected_names.push(cand.group_name.as_str());
+                                selected_names.push(cand.label.as_str());
                             }
                         }
                     }
@@ -703,7 +714,15 @@ unsafe fn open_filter_group_picker(owner: HWND, main_hwnd: HWND, config_file: &s
     }
 
     let main_state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
-    let win_height = (95 + (candidates.len() as i32) * 30 + 52).clamp(180, 560);
+    let rows = candidates.len() as i32;
+    let client_h = 36 + rows * 25 + 10 + 34 + 16;
+    let frame_h = GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYFRAME) * 2;
+    let screen_w = GetSystemMetrics(SM_CXSCREEN);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let win_w = 500i32;
+    let win_h = (client_h + frame_h).min(screen_h - 48).max(190);
+    let pos_x = ((screen_w - win_w) / 2).max(10);
+    let pos_y = ((screen_h - win_h) / 2).max(10);
 
     let cls = wide("WarpscoutFilterPickerDlg");
     let wc = WNDCLASSW {
@@ -728,10 +747,10 @@ unsafe fn open_filter_group_picker(owner: HWND, main_hwnd: HWND, config_file: &s
         cls.as_ptr(),
         wide("Выбор групп для 🤖 в filter:").as_ptr(),
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        350,
-        240,
-        500,
-        win_height,
+        pos_x,
+        pos_y,
+        win_w,
+        win_h,
         owner,
         null_mut(),
         GetModuleHandleW(null()),
