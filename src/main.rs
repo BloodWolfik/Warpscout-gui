@@ -72,6 +72,19 @@ struct SettingsData {
     last_config: String,
 }
 
+#[derive(Clone)]
+struct FilterGroupCandidate {
+    group_name: String,
+    filter_line_idx: usize,
+}
+
+struct FilterPickerContext {
+    main_hwnd: HWND,
+    config_file: String,
+    candidates: Vec<FilterGroupCandidate>,
+    chk_hwnds: Vec<HWND>,
+}
+
 fn default_commands() -> Vec<CommandItem> {
     vec![
         CommandItem { name: "Регистрация".into(), desc: "Регистрация в системе".into(), param: "register".into() },
@@ -406,13 +419,342 @@ fn extract_robot_addr(line: &str) -> Option<String> {
     Some(rest[..end].trim().to_string())
 }
 
+fn parse_group_name(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("- name:")?.trim();
+    let unquoted = if (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
+        || (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2)
+    {
+        &rest[1..rest.len() - 1]
+    } else {
+        rest
+    };
+    let name = unquoted.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn find_groups_missing_robot_filter(content: &str) -> Vec<FilterGroupCandidate> {
+    let mut candidates = Vec::new();
+    let mut in_proxy_groups = false;
+    let mut current_group: Option<String> = None;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+
+        if indent == 0 && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            in_proxy_groups = trimmed.starts_with("proxy-groups:");
+            current_group = None;
+            continue;
+        }
+
+        if !in_proxy_groups || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if let Some(gname) = parse_group_name(line) {
+            current_group = Some(gname);
+            continue;
+        }
+
+        if let Some(ref gname) = current_group {
+            if let Some(pos) = line.find("filter:") {
+                let after = &line[pos + "filter:".len()..];
+                if !after.contains('🤖') {
+                    candidates.push(FilterGroupCandidate {
+                        group_name: gname.clone(),
+                        filter_line_idx: idx,
+                    });
+                }
+            }
+        }
+    }
+
+    candidates
+}
+
+fn add_robot_to_filter_line(line: &str) -> Option<String> {
+    let idx = line.find("filter:")?;
+    let after_key = &line[idx + "filter:".len()..];
+    if after_key.contains('🤖') {
+        return None;
+    }
+
+    let trimmed_right = line.trim_end_matches(|c| c == '\r' || c == '\n');
+    let line_ending = &line[trimmed_right.len()..];
+
+    let prefix = &trimmed_right[..idx + "filter:".len()];
+    let val_part = &trimmed_right[idx + "filter:".len()..];
+
+    let updated_val = if let Some(quote_pos) = val_part.rfind('"') {
+        let before_quote = &val_part[..quote_pos];
+        let after_quote = &val_part[quote_pos..];
+        if before_quote.trim_end().ends_with('|') {
+            format!("{before_quote}🤖{after_quote}")
+        } else {
+            format!("{before_quote}|🤖{after_quote}")
+        }
+    } else if let Some(quote_pos) = val_part.rfind('\'') {
+        let before_quote = &val_part[..quote_pos];
+        let after_quote = &val_part[quote_pos..];
+        if before_quote.trim_end().ends_with('|') {
+            format!("{before_quote}🤖{after_quote}")
+        } else {
+            format!("{before_quote}|🤖{after_quote}")
+        }
+    } else {
+        let trimmed_val = val_part.trim_end();
+        let ws_len = val_part.len() - trimmed_val.len();
+        let ws = &val_part[val_part.len() - ws_len..];
+        let sep = if trimmed_val.trim().is_empty() || trimmed_val.ends_with('|') {
+            ""
+        } else {
+            "|"
+        };
+        format!("{trimmed_val}{sep}🤖{ws}")
+    };
+
+    Some(format!("{prefix}{updated_val}{line_ending}"))
+}
+
+fn apply_robot_to_selected_lines(config_file: &str, target_line_indices: &[usize]) -> Result<usize, String> {
+    if target_line_indices.is_empty() {
+        return Ok(0);
+    }
+
+    let content = fs::read_to_string(config_file).map_err(|e| e.to_string())?;
+    let mut changed = 0usize;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for (idx, line) in content.split_inclusive('\n').enumerate() {
+        if target_line_indices.contains(&idx) {
+            if let Some(updated) = add_robot_to_filter_line(line) {
+                out_lines.push(updated);
+                changed += 1;
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if changed > 0 {
+        fs::write(config_file, out_lines.concat()).map_err(|e| e.to_string())?;
+    }
+    Ok(changed)
+}
+
+unsafe extern "system" fn filter_picker_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    const ID_ALL_BTN: usize = 4001;
+    const ID_APPLY_BTN: usize = 4002;
+    const ID_CHK_BASE: usize = 4100;
+
+    match msg {
+        WM_CREATE => {
+            let cs = &*(l as *const CREATESTRUCTW);
+            let ctx = &mut *(cs.lpCreateParams as *mut FilterPickerContext);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+
+            let state = &*(GetWindowLongPtrW(ctx.main_hwnd, 0) as *const AppState);
+            create_ctl(
+                hwnd,
+                "STATIC",
+                "В строках filter: этих групп нет эмодзи 🤖. Выберите нужные:",
+                0,
+                0,
+                0,
+                [16, 12, 460, 22],
+                state.ui_font,
+            );
+
+            ctx.chk_hwnds.clear();
+            let mut y = 42i32;
+            for (i, cand) in ctx.candidates.iter().enumerate() {
+                let chk = create_ctl(
+                    hwnd,
+                    "BUTTON",
+                    &cand.group_name,
+                    (BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+                    0,
+                    ID_CHK_BASE + i,
+                    [20, y, 450, 26],
+                    state.ui_font,
+                );
+                ctx.chk_hwnds.push(chk);
+                y += 30;
+            }
+
+            let btn_y = y.max(80) + 10;
+            create_ctl(
+                hwnd,
+                "BUTTON",
+                "Во все",
+                (BS_OWNERDRAW as u32) | WS_TABSTOP,
+                0,
+                ID_ALL_BTN,
+                [16, btn_y, 150, 34],
+                state.btn_font,
+            );
+            create_ctl(
+                hwnd,
+                "BUTTON",
+                "Применить",
+                (BS_OWNERDRAW as u32) | WS_TABSTOP,
+                0,
+                ID_APPLY_BTN,
+                [178, btn_y, 298, 34],
+                state.btn_font,
+            );
+        }
+        WM_DRAWITEM => {
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const FilterPickerContext;
+            if !ctx_ptr.is_null() {
+                let main_hwnd = (*ctx_ptr).main_hwnd;
+                let state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
+                match item.CtlID as usize {
+                    ID_ALL_BTN => {
+                        draw_flat_button(item, COL_BTN_DARK, COL_BTN_HOVER, COL_TEXT, state.btn_font);
+                        return 1;
+                    }
+                    ID_APPLY_BTN => {
+                        draw_flat_button(item, COL_ACCENT_GREEN, 0x8fd4ab, COL_DARK_INK, state.btn_font);
+                        return 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        WM_COMMAND => {
+            let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FilterPickerContext;
+            if ctx_ptr.is_null() {
+                return 0;
+            }
+            let ctx = &*ctx_ptr;
+            match (w & 0xffff) as usize {
+                ID_ALL_BTN => {
+                    for &chk in &ctx.chk_hwnds {
+                        SendMessageW(chk, BM_SETCHECK, BST_CHECKED as usize, 0);
+                    }
+                }
+                ID_APPLY_BTN => {
+                    let mut selected_lines = Vec::new();
+                    let mut selected_names = Vec::new();
+                    for (i, &chk) in ctx.chk_hwnds.iter().enumerate() {
+                        if SendMessageW(chk, BM_GETCHECK, 0, 0) == BST_CHECKED as isize {
+                            if let Some(cand) = ctx.candidates.get(i) {
+                                selected_lines.push(cand.filter_line_idx);
+                                selected_names.push(cand.group_name.as_str());
+                            }
+                        }
+                    }
+
+                    let main_state = &*(GetWindowLongPtrW(ctx.main_hwnd, 0) as *const AppState);
+                    if selected_lines.is_empty() {
+                        append_log_text(main_state.log_edit, "[INFO] Эмодзи 🤖 в filter: не добавлен (группы не выбраны).\n");
+                    } else {
+                        match apply_robot_to_selected_lines(&ctx.config_file, &selected_lines) {
+                            Ok(count) => append_log_text(
+                                main_state.log_edit,
+                                &format!(
+                                    "[OK] Эмодзи 🤖 добавлен в filter: групп ({count}): {}\n",
+                                    selected_names.join(", ")
+                                ),
+                            ),
+                            Err(e) => append_log_text(
+                                main_state.log_edit,
+                                &format!("[ОШИБКА] Не удалось обновить filter: {e}\n"),
+                            ),
+                        }
+                    }
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+        }
+        WM_CTLCOLORSTATIC => {
+            let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const FilterPickerContext;
+            if !ctx_ptr.is_null() {
+                let main_state = &*(GetWindowLongPtrW((*ctx_ptr).main_hwnd, 0) as *const AppState);
+                SetBkColor(w as HDC, COL_WINDOW_BG);
+                SetTextColor(w as HDC, COL_TEXT);
+                return main_state.bg_brush as isize;
+            }
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+        }
+        _ => return DefWindowProcW(hwnd, msg, w, l),
+    }
+    0
+}
+
+unsafe fn open_filter_group_picker(owner: HWND, main_hwnd: HWND, config_file: &str) {
+    let Ok(content) = fs::read_to_string(config_file) else {
+        return;
+    };
+    let candidates = find_groups_missing_robot_filter(&content);
+    if candidates.is_empty() {
+        return;
+    }
+
+    let main_state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
+    let win_height = (95 + (candidates.len() as i32) * 30 + 52).clamp(180, 560);
+
+    let cls = wide("WarpscoutFilterPickerDlg");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(filter_picker_proc),
+        hInstance: GetModuleHandleW(null()),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hbrBackground: main_state.bg_brush,
+        lpszClassName: cls.as_ptr(),
+        ..zeroed()
+    };
+    RegisterClassW(&wc);
+
+    let mut ctx = FilterPickerContext {
+        main_hwnd,
+        config_file: config_file.to_string(),
+        candidates,
+        chk_hwnds: Vec::new(),
+    };
+
+    let dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        cls.as_ptr(),
+        wide("Выбор групп для 🤖 в filter:").as_ptr(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        350,
+        240,
+        500,
+        win_height,
+        owner,
+        null_mut(),
+        GetModuleHandleW(null()),
+        &mut ctx as *mut _ as *mut _,
+    );
+
+    EnableWindow(owner, 0);
+    let mut m: MSG = zeroed();
+    while IsWindow(dlg) != 0 && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    EnableWindow(owner, 1);
+    SetActiveWindow(owner);
+}
+
 unsafe fn update_proxies_logic(
     log_edit: HWND,
     report_file: &str,
     config_file: &str,
     clean_mode: bool,
     append_mode: bool,
-) {
+) -> bool {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -421,14 +763,14 @@ unsafe fn update_proxies_logic(
 
     if !Path::new(report_file).exists() || !Path::new(config_file).exists() {
         append_log_text(log_edit, "[ОШИБКА] Один из файлов не найден для обновления прокси!\n");
-        return;
+        return false;
     }
 
     let report_content = match fs::read_to_string(report_file) {
         Ok(c) => c,
         Err(e) => {
             append_log_text(log_edit, &format!("[ОШИБКА] Не удалось прочитать отчет: {e}\n"));
-            return;
+            return false;
         }
     };
 
@@ -450,20 +792,20 @@ unsafe fn update_proxies_logic(
 
     if addresses.is_empty() {
         append_log_text(log_edit, "[ОШИБКА] В отчете не найдено IP:PORT адресов!\n");
-        return;
+        return false;
     }
 
     let config_content = match fs::read_to_string(config_file) {
         Ok(c) => c,
         Err(e) => {
             append_log_text(log_edit, &format!("[ОШИБКА] Не удалось прочитать конфиг: {e}\n"));
-            return;
+            return false;
         }
     };
 
     if let Err(e) = fs::copy(config_file, &backup_file) {
         append_log_text(log_edit, &format!("[ОШИБКА] Не удалось создать бэкап: {e}\n"));
-        return;
+        return false;
     }
 
     let result: Result<usize, String> = (|| {
@@ -567,6 +909,7 @@ unsafe fn update_proxies_logic(
         Ok(0) => {
             let _ = fs::remove_file(&backup_file);
             append_log_text(log_edit, "[OK] Нет новых адресов для добавления в конфиг.\n");
+            true
         }
         Ok(count) => {
             let bname = Path::new(&backup_file)
@@ -577,6 +920,7 @@ unsafe fn update_proxies_logic(
                 log_edit,
                 &format!("[OK] Конфиг успешно обновлен! Добавлено прокси: {count}\nБэкап сохранен: {bname}\n"),
             );
+            true
         }
         Err(e) => {
             if Path::new(&backup_file).exists() {
@@ -585,6 +929,7 @@ unsafe fn update_proxies_logic(
             } else {
                 append_log_text(log_edit, &format!("[ОШИБКА] Не удалось обновить прокси: {e}\n"));
             }
+            false
         }
     }
 }
@@ -833,7 +1178,10 @@ unsafe extern "system" fn proxy_dlg_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPA
                     let append = SendMessageW(GetDlgItem(hwnd, ID_CHK_APPEND as i32), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     save_last_config(&cfg);
                     let state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
-                    update_proxies_logic(state.log_edit, &rep, &cfg, clean, append);
+                    let ok = update_proxies_logic(state.log_edit, &rep, &cfg, clean, append);
+                    if ok {
+                        open_filter_group_picker(hwnd, main_hwnd, &cfg);
+                    }
                     DestroyWindow(hwnd);
                 }
                 _ => {}
