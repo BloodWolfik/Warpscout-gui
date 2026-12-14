@@ -114,6 +114,9 @@ unsafe fn append_log_text(edit: HWND, text: &str) {
 fn download_and_extract_warpscout(tx: std::sync::mpsc::Sender<String>) {
     let ps_script = r#"
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+
 $headers = @{ 'User-Agent' = 'Warpscout-GUI' }
 $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/vernette/warpscout/releases/latest' -Headers $headers
 $asset = $rel.assets | Where-Object {
