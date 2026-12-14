@@ -2,12 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::mem::zeroed;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,9 +36,8 @@ const IDC_CLEAR_BTN: usize = 1010;
 const IDC_ADD_BTN: usize = 1011;
 const IDC_DEL_BTN: usize = 1012;
 
-const WM_LOG_LINE: u32 = WM_APP + 10;
-const WM_PROC_DONE: u32 = WM_APP + 11;
 const TIMER_POLL: usize = 1;
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct CommandItem {
@@ -70,32 +72,26 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn get_win_text(hwnd: HWND) -> String {
-    unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let read = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        String::from_utf16_lossy(&buf[..read.max(0) as usize])
+unsafe fn get_win_text(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
     }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let read = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..read.max(0) as usize])
 }
 
-fn set_win_text(hwnd: HWND, text: &str) {
-    unsafe {
-        SetWindowTextW(hwnd, wide(text).as_ptr());
-    }
+unsafe fn set_win_text(hwnd: HWND, text: &str) {
+    SetWindowTextW(hwnd, wide(text).as_ptr());
 }
 
-fn append_log_text(edit: HWND, text: &str) {
-    unsafe {
-        let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
-        let len = GetWindowTextLengthW(edit);
-        SendMessageW(edit, EM_SETSEL, len as usize, len as isize);
-        SendMessageW(edit, EM_REPLACESEL, 0, wide(&normalized).as_ptr() as isize);
-        SendMessageW(edit, WM_VSCROLL, SB_BOTTOM as usize, 0);
-    }
+unsafe fn append_log_text(edit: HWND, text: &str) {
+    let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let len = GetWindowTextLengthW(edit);
+    SendMessageW(edit, EM_SETSEL, len as usize, len as isize);
+    SendMessageW(edit, EM_REPLACESEL, 0, wide(&normalized).as_ptr() as isize);
+    SendMessageW(edit, WM_VSCROLL, SB_BOTTOM as usize, 0);
 }
 
 struct AppState {
@@ -114,7 +110,7 @@ struct AppState {
 }
 
 impl AppState {
-    fn load_commands(&mut self) {
+    unsafe fn load_commands(&mut self) {
         if Path::new(COMMANDS_FILE).exists() {
             if let Ok(content) = fs::read_to_string(COMMANDS_FILE) {
                 if let Ok(parsed) = serde_json::from_str::<Vec<CommandItem>>(&content) {
@@ -138,63 +134,50 @@ impl AppState {
         }
     }
 
-    fn refresh_list(&self) {
-        unsafe {
-            SendMessageW(self.list_hwnd, LB_RESETCONTENT, 0, 0);
-            for item in &self.commands {
-                let label = format!("• {}", item.name);
-                SendMessageW(self.list_hwnd, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
-            }
+    unsafe fn refresh_list(&self) {
+        SendMessageW(self.list_hwnd, LB_RESETCONTENT, 0, 0);
+        for item in &self.commands {
+            let label = format!("• {}", item.name);
+            SendMessageW(self.list_hwnd, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
         }
     }
 
-    fn start_process(&mut self, hwnd: HWND, params: &str) {
+    unsafe fn start_process(&mut self, hwnd: HWND, params: &str) {
         if self.running {
-            unsafe {
-                MessageBoxW(hwnd, wide("Процесс уже выполняется.").as_ptr(), wide("Warpscout").as_ptr(), MB_ICONWARNING | MB_OK);
-            }
+            MessageBoxW(hwnd, wide("Процесс уже выполняется.").as_ptr(), wide("Warpscout").as_ptr(), MB_ICONWARNING | MB_OK);
             return;
         }
         if !Path::new(EXE_PATH).exists() {
-            unsafe {
-                MessageBoxW(
-                    hwnd,
-                    wide(&format!("Файл {EXE_PATH} не найден в текущей папке!")).as_ptr(),
-                    wide("Ошибка").as_ptr(),
-                    MB_ICONERROR | MB_OK,
-                );
-            }
+            MessageBoxW(
+                hwnd,
+                wide(&format!("Файл {EXE_PATH} не найден в текущей папке!")).as_ptr(),
+                wide("Ошибка").as_ptr(),
+                MB_ICONERROR | MB_OK,
+            );
             return;
         }
 
         self.running = true;
-        unsafe { EnableWindow(self.run_sel_btn, 0); }
+        EnableWindow(self.run_sel_btn, 0);
         set_win_text(self.log_edit, "");
         append_log_text(self.log_edit, &format!("[INFO] Запуск: {params}...\nДождитесь окончания процесса.\n\n"));
 
-        let args: Vec<String> = params.split_whitespace().map(|s| s.to_string()).collect();
+        let args: Vec<String> = params.split_whitespace().map(str::to_string).collect();
         let (tx, rx) = mpsc::channel::<String>();
         self.rx = Some(rx);
 
-        unsafe { SetTimer(hwnd, TIMER_POLL, 60, None); }
+        SetTimer(hwnd, TIMER_POLL, 60, None);
 
         thread::spawn(move || {
             let mut cmd = Command::new(EXE_PATH);
             cmd.args(&args)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::STDOUT);
-
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
+                .stderr(Stdio::STDOUT)
+                .creation_flags(CREATE_NO_WINDOW);
 
             match cmd.spawn() {
                 Ok(mut child) => {
                     if let Some(stdout) = child.stdout.take() {
-                        use std::io::{BufRead, BufReader};
                         let reader = BufReader::new(stdout);
                         for line in reader.lines().map_while(Result::ok) {
                             let _ = tx.send(format!("{line}\n"));
@@ -210,7 +193,7 @@ impl AppState {
         });
     }
 
-    fn poll_output(&mut self, hwnd: HWND) {
+    unsafe fn poll_output(&mut self, hwnd: HWND) {
         let mut finished = false;
         if let Some(rx) = &self.rx {
             while let Ok(msg) = rx.try_recv() {
@@ -222,19 +205,19 @@ impl AppState {
             }
         }
         if finished {
-            unsafe { KillTimer(hwnd, TIMER_POLL); }
+            KillTimer(hwnd, TIMER_POLL);
             self.rx = None;
             self.running = false;
             append_log_text(self.log_edit, "\n[OK] Процесс завершен!\n");
-            let sel = unsafe { SendMessageW(self.list_hwnd, LB_GETCURSEL, 0, 0) };
-            unsafe { EnableWindow(self.run_sel_btn, if sel >= 0 { 1 } else { 0 }); }
+            let sel = SendMessageW(self.list_hwnd, LB_GETCURSEL, 0, 0);
+            EnableWindow(self.run_sel_btn, if sel >= 0 { 1 } else { 0 });
         }
     }
 }
 
 fn find_latest_report() -> Option<PathBuf> {
     let entries = fs::read_dir(".").ok()?;
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
     for entry in entries.flatten() {
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -268,14 +251,25 @@ fn save_last_config(path: &str) {
     }
 }
 
-fn update_proxies_logic(
+fn extract_robot_addr(line: &str) -> Option<String> {
+    let marker = "- name: \"[🤖] ";
+    let idx = line.find(marker)?;
+    let rest = &line[idx + marker.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].trim().to_string())
+}
+
+unsafe fn update_proxies_logic(
     log_edit: HWND,
     report_file: &str,
     config_file: &str,
     clean_mode: bool,
     append_mode: bool,
 ) {
-    let stamp = format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let backup_file = format!("{config_file}.backup-{stamp}");
 
     if !Path::new(report_file).exists() || !Path::new(config_file).exists() {
@@ -294,16 +288,15 @@ fn update_proxies_logic(
     let mut addresses: Vec<String> = Vec::new();
     for line in report_content.lines() {
         let trimmed = line.trim();
-        if let Some((ip_port, _)) = trimmed.split_once(char::is_whitespace).or(Some((trimmed, ""))) {
-            if let Some((ip, port)) = ip_port.split_once(':') {
-                let octets: Vec<&str> = ip.split('.').collect();
-                if octets.len() == 4
-                    && octets.iter().all(|o| !o.is_empty() && o.chars().all(|c| c.is_ascii_digit()))
-                    && !port.is_empty()
-                    && port.chars().all(|c| c.is_ascii_digit())
-                {
-                    addresses.push(ip_port.to_string());
-                }
+        let token = trimmed.split_whitespace().next().unwrap_or(trimmed);
+        if let Some((ip, port)) = token.split_once(':') {
+            let octets: Vec<&str> = ip.split('.').collect();
+            if octets.len() == 4
+                && octets.iter().all(|o| !o.is_empty() && o.chars().all(|c| c.is_ascii_digit()))
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+            {
+                addresses.push(token.to_string());
             }
         }
     }
@@ -389,7 +382,7 @@ fn update_proxies_logic(
         let mut block = Vec::new();
         block.push(format!("{indent_spaces}  # ── 🤖 НОВЫЕ РОБОТЫ ИЗ WARPSCOUT ──"));
         for addr in &new_addresses {
-            let (ip, port) = addr.split_once(':').ok_or("Неверный формат IP:PORT")?;
+            let (ip, port) = addr.split_once(':').ok_or_else(|| "Неверный формат IP:PORT".to_string())?;
             block.push(format!("{indent_spaces}- name: \"[🤖] {addr}\""));
             block.push(format!("{property_spaces}<<: *warp-common"));
             block.push(format!("{property_spaces}server: {ip}"));
@@ -429,8 +422,14 @@ fn update_proxies_logic(
             append_log_text(log_edit, "[OK] Нет новых адресов для добавления в конфиг.\n");
         }
         Ok(count) => {
-            let bname = Path::new(&backup_file).file_name().and_then(|n| n.to_str()).unwrap_or(&backup_file);
-            append_log_text(log_edit, &format!("[OK] Конфиг успешно обновлен! Добавлено прокси: {count}\nБэкап сохранен: {bname}\n"));
+            let bname = Path::new(&backup_file)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&backup_file);
+            append_log_text(
+                log_edit,
+                &format!("[OK] Конфиг успешно обновлен! Добавлено прокси: {count}\nБэкап сохранен: {bname}\n"),
+            );
         }
         Err(e) => {
             if Path::new(&backup_file).exists() {
@@ -443,34 +442,24 @@ fn update_proxies_logic(
     }
 }
 
-fn extract_robot_addr(line: &str) -> Option<String> {
-    let marker = "- name: \"[🤖] ";
-    let idx = line.find(marker)?;
-    let rest = &line[idx + marker.len()..];
-    let end = rest.find('"')?;
-    Some(rest[..end].trim().to_string())
-}
+unsafe fn open_file_dialog(owner: HWND, title: &str, filter: &str) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let wtitle = wide(title);
+    let wfilter = wide(filter);
+    let mut ofn: OPENFILENAMEW = zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = wfilter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = wtitle.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
-fn open_file_dialog(owner: HWND, title: &str, filter: &str) -> Option<String> {
-    unsafe {
-        let mut buf = vec![0u16; 1024];
-        let wtitle = wide(title);
-        let wfilter = wide(filter);
-        let mut ofn: OPENFILENAMEW = zeroed();
-        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-        ofn.hwndOwner = owner;
-        ofn.lpstrFilter = wfilter.as_ptr();
-        ofn.lpstrFile = buf.as_mut_ptr();
-        ofn.nMaxFile = buf.len() as u32;
-        ofn.lpstrTitle = wtitle.as_ptr();
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-        if GetOpenFileNameW(&mut ofn) != 0 {
-            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Some(String::from_utf16_lossy(&buf[..end]))
-        } else {
-            None
-        }
+    if GetOpenFileNameW(&mut ofn) != 0 {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    } else {
+        None
     }
 }
 
@@ -575,7 +564,7 @@ unsafe extern "system" fn proxy_dlg_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPA
 
             let state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
             let latest_rep = find_latest_report()
-                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                .and_then(|p| p.to_str().map(str::to_string))
                 .unwrap_or_default();
             let last_cfg = load_last_config();
 
@@ -873,13 +862,13 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             let state_ptr = GetWindowLongPtrW(hwnd, 0) as *const AppState;
             if !state_ptr.is_null() {
                 let s = &*state_ptr;
-                if (w as HWND) == s.log_edit {
-                    SetBkColor(l as HDC, 0x181a1f);
-                    SetTextColor(l as HDC, 0x79c398);
+                if (l as HWND) == s.log_edit {
+                    SetBkColor(w as HDC, 0x181a1f);
+                    SetTextColor(w as HDC, 0x79c398);
                     return s.log_brush as isize;
                 }
-                SetBkColor(l as HDC, 0x241e1e);
-                SetTextColor(l as HDC, 0xc0b2ab);
+                SetBkColor(w as HDC, 0x241e1e);
+                SetTextColor(w as HDC, 0xc0b2ab);
                 return s.bg_brush as isize;
             }
         }
