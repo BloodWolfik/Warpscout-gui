@@ -41,19 +41,19 @@ const TIMER_POLL: usize = 1;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 // Цвета в формате Win32 COLORREF (0x00BBGGRR)
-const COL_WINDOW_BG: u32 = 0x241e1e;     // ~#1e1e24
-const COL_PANEL_BG: u32 = 0x342c28;      // ~#282c34
-const COL_LOG_BG: u32 = 0x1f1a18;        // ~#181a1f
-const COL_BORDER: u32 = 0x52443e;        // ~#3e4452
-const COL_TEXT: u32 = 0xbfb2ab;          // ~#abb2bf
-const COL_ACCENT_BLUE: u32 = 0xefaf61;   // ~#61afef
-const COL_ACCENT_GOLD: u32 = 0x7bc0e5;   // ~#e5c07b
-const COL_ACCENT_CYAN: u32 = 0xc2b656;   // ~#56b6c2
-const COL_ACCENT_GREEN: u32 = 0x79c398;  // ~#98c379
-const COL_ACCENT_RED: u32 = 0x756ce0;    // ~#e06c75
-const COL_BTN_DARK: u32 = 0x4b3f3a;      // ~#3a3f4b
-const COL_BTN_HOVER: u32 = 0x63524b;     // ~#4b5263
-const COL_DARK_INK: u32 = 0x241e1e;      // тёмный текст на ярких кнопках
+const COL_WINDOW_BG: u32 = 0x241e1e;
+const COL_PANEL_BG: u32 = 0x342c28;
+const COL_LOG_BG: u32 = 0x1f1a18;
+const COL_BORDER: u32 = 0x52443e;
+const COL_TEXT: u32 = 0xbfb2ab;
+const COL_ACCENT_BLUE: u32 = 0xefaf61;
+const COL_ACCENT_GOLD: u32 = 0x7bc0e5;
+const COL_ACCENT_CYAN: u32 = 0xc2b656;
+const COL_ACCENT_GREEN: u32 = 0x79c398;
+const COL_ACCENT_RED: u32 = 0x756ce0;
+const COL_BTN_DARK: u32 = 0x4b3f3a;
+const COL_BTN_HOVER: u32 = 0x63524b;
+const COL_DARK_INK: u32 = 0x241e1e;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct CommandItem {
@@ -527,6 +527,22 @@ unsafe fn create_ctl(
     hwnd
 }
 
+unsafe fn draw_round_box(dc: HDC, rect: &RECT, fill_col: u32, border_col: u32, radius: i32) {
+    let parent_brush = CreateSolidBrush(COL_WINDOW_BG);
+    FillRect(dc, rect, parent_brush);
+    DeleteObject(parent_brush);
+
+    let brush = CreateSolidBrush(fill_col);
+    let pen = CreatePen(PS_SOLID as i32, 1, border_col);
+    let old_brush = SelectObject(dc, brush);
+    let old_pen = SelectObject(dc, pen);
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
 unsafe fn draw_flat_button(item: &DRAWITEMSTRUCT, base_bg: u32, hover_bg: u32, fg: u32, font: HFONT) {
     let disabled = item.itemState & ODS_DISABLED != 0;
     let pressed = item.itemState & ODS_SELECTED != 0;
@@ -541,13 +557,7 @@ unsafe fn draw_flat_button(item: &DRAWITEMSTRUCT, base_bg: u32, hover_bg: u32, f
         base_bg
     };
 
-    let brush = CreateSolidBrush(fill);
-    FillRect(item.hDC, &item.rcItem, brush);
-    DeleteObject(brush);
-
-    let border_brush = CreateSolidBrush(COL_BORDER);
-    FrameRect(item.hDC, &item.rcItem, border_brush);
-    DeleteObject(border_brush);
+    draw_round_box(item.hDC, &item.rcItem, fill, COL_BORDER, 10);
 
     let old_font = SelectObject(item.hDC, font);
     SetBkMode(item.hDC, TRANSPARENT as i32);
@@ -767,7 +777,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
 
             let list_style = (LBS_NOTIFY as u32) | (LBS_OWNERDRAWFIXED as u32) | WS_VSCROLL | WS_TABSTOP;
             s.list_hwnd = create_ctl(hwnd, "LISTBOX", "", list_style, WS_EX_CLIENTEDGE, IDC_LIST, [12, 42, 706, 126], s.ui_font);
-            SendMessageW(s.list_hwnd, LB_SETITEMHEIGHT, 0, 24);
+            SendMessageW(s.list_hwnd, LB_SETITEMHEIGHT, 0, 26);
 
             s.manual_edit = create_ctl(hwnd, "EDIT", "", (ES_AUTOHSCROLL as u32) | WS_TABSTOP, WS_EX_CLIENTEDGE, IDC_MANUAL_EDIT, [12, 178, 586, 30], s.ui_font);
             create_ctl(hwnd, "BUTTON", "▶ Выполнить", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_MANUAL_RUN, [606, 178, 112, 30], s.btn_font);
@@ -799,7 +809,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             let dc = BeginPaint(hwnd, &mut ps);
             let mut client: RECT = zeroed();
             GetClientRect(hwnd, &mut client);
-            FillRect(dc, &client, CreateSolidBrush(COL_WINDOW_BG));
+            let bg = CreateSolidBrush(COL_WINDOW_BG);
+            FillRect(dc, &client, bg);
+            DeleteObject(bg);
 
             let old_font = SelectObject(dc, {
                 let p = GetWindowLongPtrW(hwnd, 0) as *const AppState;
@@ -825,10 +837,15 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 let selected = item.itemState & ODS_SELECTED != 0;
                 let row_bg = if selected { COL_ACCENT_BLUE } else { COL_PANEL_BG };
                 let row_fg = if selected { COL_DARK_INK } else { COL_TEXT };
+                let border = if selected { COL_ACCENT_BLUE } else { COL_PANEL_BG };
 
-                let brush = CreateSolidBrush(row_bg);
-                FillRect(item.hDC, &item.rcItem, brush);
-                DeleteObject(brush);
+                let mut padded = item.rcItem;
+                padded.left += 4;
+                padded.right -= 4;
+                padded.top += 1;
+                padded.bottom -= 1;
+
+                draw_round_box(item.hDC, &padded, row_bg, border, 8);
 
                 if (item.itemID as usize) < s.commands.len() {
                     let label = format!("• {}", s.commands[item.itemID as usize].name);
@@ -836,7 +853,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                     let old_font = SelectObject(item.hDC, s.ui_font);
                     SetBkMode(item.hDC, TRANSPARENT as i32);
                     SetTextColor(item.hDC, row_fg);
-                    let mut r = item.rcItem;
+                    let mut r = padded;
                     r.left += 10;
                     DrawTextW(item.hDC, wlabel.as_ptr(), -1, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                     SelectObject(item.hDC, old_font);
@@ -1028,7 +1045,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             let state_ptr = GetWindowLongPtrW(hwnd, 0) as *const AppState;
             if !state_ptr.is_null() {
                 let s = &*state_ptr;
-                if (l as HWND) == s.log_edit {
+                if (w as HWND) == s.log_edit {
                     SetBkColor(w as HDC, COL_LOG_BG);
                     SetTextColor(w as HDC, COL_ACCENT_GREEN);
                     return s.log_brush as isize;
