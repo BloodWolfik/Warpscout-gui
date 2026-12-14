@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::mem::zeroed;
@@ -75,8 +76,7 @@ struct SettingsData {
 #[derive(Clone)]
 struct FilterGroupCandidate {
     group_name: String,
-    label: String,
-    filter_line_idx: usize,
+    filter_line_indices: Vec<usize>,
 }
 
 struct FilterPickerContext {
@@ -422,6 +422,9 @@ fn extract_robot_addr(line: &str) -> Option<String> {
 
 fn parse_group_name(line: &str) -> Option<String> {
     let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return None;
+    }
     let rest = trimmed.strip_prefix("- name:")?.trim();
     let unquoted = if (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
         || (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2)
@@ -439,7 +442,8 @@ fn parse_group_name(line: &str) -> Option<String> {
 }
 
 fn find_groups_missing_robot_filter(content: &str) -> Vec<FilterGroupCandidate> {
-    let mut candidates = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped_lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut in_proxy_groups = false;
     let mut current_group: Option<String> = None;
 
@@ -464,43 +468,46 @@ fn find_groups_missing_robot_filter(content: &str) -> Vec<FilterGroupCandidate> 
         }
 
         if let Some(ref gname) = current_group {
-            if let Some(pos) = line.find("filter:") {
-                let after = &line[pos + "filter:".len()..];
+            if let Some(after) = trimmed.strip_prefix("filter:") {
                 if !after.contains('🤖') {
-                    candidates.push(FilterGroupCandidate {
-                        group_name: gname.clone(),
-                        label: gname.clone(),
-                        filter_line_idx: idx,
-                    });
+                    if !grouped_lines.contains_key(gname) {
+                        order.push(gname.clone());
+                    }
+                    grouped_lines.entry(gname.clone()).or_default().push(idx);
                 }
             }
         }
     }
 
-    for i in 0..candidates.len() {
-        let name_i = candidates[i].group_name.clone();
-        let dup_count = candidates.iter().filter(|c| c.group_name == name_i).count();
-        if dup_count > 1 {
-            let line_num = candidates[i].filter_line_idx + 1;
-            candidates[i].label = format!("{name_i} (стр. {line_num})");
-        }
-    }
-
-    candidates
+    order
+        .into_iter()
+        .filter_map(|group_name| {
+            let filter_line_indices = grouped_lines.remove(&group_name)?;
+            Some(FilterGroupCandidate {
+                group_name,
+                filter_line_indices,
+            })
+        })
+        .collect()
 }
 
 fn add_robot_to_filter_line(line: &str) -> Option<String> {
-    let idx = line.find("filter:")?;
-    let after_key = &line[idx + "filter:".len()..];
-    if after_key.contains('🤖') {
+    let trimmed_right = line.trim_end_matches(|c| c == '\r' || c == '\n');
+    let line_ending = &line[trimmed_right.len()..];
+    let trimmed_left = trimmed_right.trim_start();
+
+    // Строго ключ `filter:`, игнорируем `exclude-filter:` и комментарии
+    if trimmed_left.starts_with('#') || !trimmed_left.starts_with("filter:") {
         return None;
     }
 
-    let trimmed_right = line.trim_end_matches(|c| c == '\r' || c == '\n');
-    let line_ending = &line[trimmed_right.len()..];
+    let prefix_len = (trimmed_right.len() - trimmed_left.len()) + "filter:".len();
+    let prefix = &trimmed_right[..prefix_len];
+    let val_part = &trimmed_right[prefix_len..];
 
-    let prefix = &trimmed_right[..idx + "filter:".len()];
-    let val_part = &trimmed_right[idx + "filter:".len()..];
+    if val_part.contains('🤖') {
+        return None;
+    }
 
     let updated_val = if let Some(quote_pos) = val_part.rfind('"') {
         let before_quote = &val_part[..quote_pos];
@@ -588,7 +595,7 @@ unsafe extern "system" fn filter_picker_proc(hwnd: HWND, msg: u32, w: WPARAM, l:
                 let chk = create_ctl(
                     hwnd,
                     "BUTTON",
-                    &cand.label,
+                    &cand.group_name,
                     (BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
                     0,
                     ID_CHK_BASE + i,
@@ -658,8 +665,8 @@ unsafe extern "system" fn filter_picker_proc(hwnd: HWND, msg: u32, w: WPARAM, l:
                     for (i, &chk) in ctx.chk_hwnds.iter().enumerate() {
                         if SendMessageW(chk, BM_GETCHECK, 0, 0) == BST_CHECKED as isize {
                             if let Some(cand) = ctx.candidates.get(i) {
-                                selected_lines.push(cand.filter_line_idx);
-                                selected_names.push(cand.label.as_str());
+                                selected_lines.extend(cand.filter_line_indices.iter().copied());
+                                selected_names.push(cand.group_name.as_str());
                             }
                         }
                     }
@@ -672,7 +679,7 @@ unsafe extern "system" fn filter_picker_proc(hwnd: HWND, msg: u32, w: WPARAM, l:
                             Ok(count) => append_log_text(
                                 main_state.log_edit,
                                 &format!(
-                                    "[OK] Эмодзи 🤖 добавлен в filter: групп ({count}): {}\n",
+                                    "[OK] Эмодзи 🤖 добавлен в filter: строк обновлено ({count}), группы: {}\n",
                                     selected_names.join(", ")
                                 ),
                             ),
