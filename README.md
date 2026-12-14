@@ -4,7 +4,7 @@
 
 # Скриншот
   <details>
-<summary>Показать скриншот интерфейса</summary>
+<summary>Тык</summary>
 
 ![Панель управления Warpscout](GUI.jpg)
 
