@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader};
