@@ -496,7 +496,6 @@ fn add_robot_to_filter_line(line: &str) -> Option<String> {
     let line_ending = &line[trimmed_right.len()..];
     let trimmed_left = trimmed_right.trim_start();
 
-    // Строго ключ `filter:`, игнорируем `exclude-filter:` и комментарии
     if trimmed_left.starts_with('#') || !trimmed_left.starts_with("filter:") {
         return None;
     }
