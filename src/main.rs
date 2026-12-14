@@ -1045,14 +1045,23 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             let state_ptr = GetWindowLongPtrW(hwnd, 0) as *const AppState;
             if !state_ptr.is_null() {
                 let s = &*state_ptr;
-                if (w as HWND) == s.log_edit {
+                SetBkColor(w as HDC, COL_PANEL_BG);
+                SetTextColor(w as HDC, COL_TEXT);
+                return s.panel_brush as isize;
+            }
+        }
+        WM_CTLCOLORSTATIC => {
+            let state_ptr = GetWindowLongPtrW(hwnd, 0) as *const AppState;
+            if !state_ptr.is_null() {
+                let s = &*state_ptr;
+                if (l as HWND) == s.log_edit {
                     SetBkColor(w as HDC, COL_LOG_BG);
                     SetTextColor(w as HDC, COL_ACCENT_GREEN);
                     return s.log_brush as isize;
                 }
-                SetBkColor(w as HDC, COL_PANEL_BG);
+                SetBkColor(w as HDC, COL_WINDOW_BG);
                 SetTextColor(w as HDC, COL_TEXT);
-                return s.panel_brush as isize;
+                return s.bg_brush as isize;
             }
         }
         WM_DESTROY => {
