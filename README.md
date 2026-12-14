@@ -2,6 +2,9 @@
 
 Лёгкая нативная графическая панель управления для утилиты **Warpscout** (`warpscout.exe`) на Windows, написанная на **Rust** с использованием `windows-sys` (Win32 API + GDI) в тёмной теме.
 
+# Скриншот
+  https://github.com/BloodWolfik/Warpscout-gui/blob/main/GUI.jpg
+
 ## Основные возможности
 
 * **Управление командами (`commands.json`)**
