@@ -1,7 +1,5 @@
 #![windows_subsystem = "windows"]
 
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -18,6 +16,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -40,6 +39,21 @@ const IDC_DEL_BTN: usize = 1012;
 
 const TIMER_POLL: usize = 1;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+// Цвета в формате Win32 COLORREF (0x00BBGGRR)
+const COL_WINDOW_BG: u32 = 0x241e1e;     // ~#1e1e24
+const COL_PANEL_BG: u32 = 0x342c28;      // ~#282c34
+const COL_LOG_BG: u32 = 0x1f1a18;        // ~#181a1f
+const COL_BORDER: u32 = 0x52443e;        // ~#3e4452
+const COL_TEXT: u32 = 0xbfb2ab;          // ~#abb2bf
+const COL_ACCENT_BLUE: u32 = 0xefaf61;   // ~#61afef
+const COL_ACCENT_GOLD: u32 = 0x7bc0e5;   // ~#e5c07b
+const COL_ACCENT_CYAN: u32 = 0xc2b656;   // ~#56b6c2
+const COL_ACCENT_GREEN: u32 = 0x79c398;  // ~#98c379
+const COL_ACCENT_RED: u32 = 0x756ce0;    // ~#e06c75
+const COL_BTN_DARK: u32 = 0x4b3f3a;      // ~#3a3f4b
+const COL_BTN_HOVER: u32 = 0x63524b;     // ~#4b5263
+const COL_DARK_INK: u32 = 0x241e1e;      // тёмный текст на ярких кнопках
 
 #[derive(Serialize, Deserialize, Clone)]
 struct CommandItem {
@@ -103,9 +117,11 @@ struct AppState {
     run_sel_btn: HWND,
     log_edit: HWND,
     bg_brush: HBRUSH,
-    input_brush: HBRUSH,
+    panel_brush: HBRUSH,
     log_brush: HBRUSH,
     ui_font: HFONT,
+    title_font: HFONT,
+    btn_font: HFONT,
     mono_font: HFONT,
     rx: Option<Receiver<String>>,
     running: bool,
@@ -161,6 +177,7 @@ impl AppState {
 
         self.running = true;
         EnableWindow(self.run_sel_btn, 0);
+        InvalidateRect(self.run_sel_btn, null(), 0);
         set_win_text(self.log_edit, "");
         append_log_text(self.log_edit, &format!("[INFO] Запуск: {params}...\nДождитесь окончания процесса.\n\n"));
 
@@ -227,6 +244,7 @@ impl AppState {
             append_log_text(self.log_edit, "\n[OK] Процесс завершен!\n");
             let sel = SendMessageW(self.list_hwnd, LB_GETCURSEL, 0, 0);
             EnableWindow(self.run_sel_btn, if sel >= 0 { 1 } else { 0 });
+            InvalidateRect(self.run_sel_btn, null(), 0);
         }
     }
 }
@@ -396,7 +414,7 @@ unsafe fn update_proxies_logic(
         }
 
         let mut block = Vec::new();
-        block.push(format!("{indent_spaces}  # ── 🤖 НОВЫЕ РОБОТЫ ИЗ WARPSCOUT ──"));
+        block.push(format!("{indent_spaces}  # ── НОВЫЕ УЗЛЫ ИЗ WARPSCOUT ──"));
         for addr in &new_addresses {
             let (ip, port) = addr.split_once(':').ok_or_else(|| "Неверный формат IP:PORT".to_string())?;
             block.push(format!("{indent_spaces}- name: \"[🤖] {addr}\""));
@@ -509,6 +527,42 @@ unsafe fn create_ctl(
     hwnd
 }
 
+unsafe fn draw_flat_button(item: &DRAWITEMSTRUCT, base_bg: u32, hover_bg: u32, fg: u32, font: HFONT) {
+    let disabled = item.itemState & ODS_DISABLED != 0;
+    let pressed = item.itemState & ODS_SELECTED != 0;
+    let mut cursor: POINT = zeroed();
+    let hovered = !disabled && GetCursorPos(&mut cursor) != 0 && WindowFromPoint(cursor) == item.hwndItem;
+
+    let fill = if disabled {
+        0x3a322e
+    } else if pressed || hovered {
+        hover_bg
+    } else {
+        base_bg
+    };
+
+    let brush = CreateSolidBrush(fill);
+    FillRect(item.hDC, &item.rcItem, brush);
+    DeleteObject(brush);
+
+    let border_brush = CreateSolidBrush(COL_BORDER);
+    FrameRect(item.hDC, &item.rcItem, border_brush);
+    DeleteObject(border_brush);
+
+    let old_font = SelectObject(item.hDC, font);
+    SetBkMode(item.hDC, TRANSPARENT as i32);
+    SetTextColor(item.hDC, if disabled { 0x7a706b } else { fg });
+
+    let mut text = [0u16; 64];
+    let len = GetWindowTextW(item.hwndItem, text.as_mut_ptr(), 64);
+    let mut rect = item.rcItem;
+    if pressed {
+        OffsetRect(&mut rect, 1, 1);
+    }
+    DrawTextW(item.hDC, text.as_ptr(), len, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(item.hDC, old_font);
+}
+
 unsafe extern "system" fn add_cmd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     const ID_NAME: usize = 2001;
     const ID_PARAM: usize = 2002;
@@ -528,7 +582,16 @@ unsafe extern "system" fn add_cmd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
             create_ctl(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, ID_PARAM, [14, 90, 340, 26], state.ui_font);
             create_ctl(hwnd, "STATIC", "Описание:", 0, 0, 0, [14, 124, 340, 20], state.ui_font);
             create_ctl(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, ID_DESC, [14, 146, 340, 26], state.ui_font);
-            create_ctl(hwnd, "BUTTON", "Сохранить", BS_PUSHBUTTON as u32, 0, ID_SAVE, [14, 186, 340, 34], state.ui_font);
+            create_ctl(hwnd, "BUTTON", "Сохранить", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, ID_SAVE, [14, 186, 340, 34], state.btn_font);
+        }
+        WM_DRAWITEM => {
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            let main_hwnd = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+            if !main_hwnd.is_null() && item.CtlID as usize == ID_SAVE {
+                let state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
+                draw_flat_button(item, COL_ACCENT_GREEN, 0x8fd4ab, COL_DARK_INK, state.btn_font);
+                return 1;
+            }
         }
         WM_COMMAND => {
             if (w & 0xffff) as usize == ID_SAVE {
@@ -546,13 +609,22 @@ unsafe extern "system" fn add_cmd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                 }
             }
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+        WM_CTLCOLORSTATIC => {
             let main_hwnd = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
             if !main_hwnd.is_null() {
                 let state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
-                SetBkColor(w as HDC, 0x241e1e);
-                SetTextColor(w as HDC, 0xc0b2ab);
-                return state.input_brush as isize;
+                SetBkColor(w as HDC, COL_WINDOW_BG);
+                SetTextColor(w as HDC, COL_TEXT);
+                return state.bg_brush as isize;
+            }
+        }
+        WM_CTLCOLOREDIT => {
+            let main_hwnd = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+            if !main_hwnd.is_null() {
+                let state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
+                SetBkColor(w as HDC, COL_PANEL_BG);
+                SetTextColor(w as HDC, COL_TEXT);
+                return state.panel_brush as isize;
             }
         }
         WM_CLOSE => {
@@ -586,15 +658,33 @@ unsafe extern "system" fn proxy_dlg_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPA
 
             create_ctl(hwnd, "STATIC", "Файл отчета Warpscout:", 0, 0, 0, [16, 14, 510, 20], state.ui_font);
             create_ctl(hwnd, "EDIT", &latest_rep, ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, ID_REP_EDIT, [16, 38, 460, 26], state.ui_font);
-            create_ctl(hwnd, "BUTTON", "...", BS_PUSHBUTTON as u32, 0, ID_REP_BROWSE, [484, 38, 42, 26], state.ui_font);
+            create_ctl(hwnd, "BUTTON", "...", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, ID_REP_BROWSE, [484, 38, 42, 26], state.btn_font);
 
             create_ctl(hwnd, "STATIC", "Конфигурационный файл (YAML):", 0, 0, 0, [16, 76, 510, 20], state.ui_font);
             create_ctl(hwnd, "EDIT", &last_cfg, ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, ID_CFG_EDIT, [16, 100, 460, 26], state.ui_font);
-            create_ctl(hwnd, "BUTTON", "...", BS_PUSHBUTTON as u32, 0, ID_CFG_BROWSE, [484, 100, 42, 26], state.ui_font);
+            create_ctl(hwnd, "BUTTON", "...", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, ID_CFG_BROWSE, [484, 100, 42, 26], state.btn_font);
 
             create_ctl(hwnd, "BUTTON", "Чистый режим (удалить старые и пересоздать)", BS_AUTOCHECKBOX as u32, 0, ID_CHK_CLEAN, [16, 142, 510, 24], state.ui_font);
             create_ctl(hwnd, "BUTTON", "Добавочный режим (только новые)", BS_AUTOCHECKBOX as u32, 0, ID_CHK_APPEND, [16, 172, 510, 24], state.ui_font);
-            create_ctl(hwnd, "BUTTON", "Выполнить обновление", BS_PUSHBUTTON as u32, 0, ID_EXEC, [16, 214, 510, 38], state.ui_font);
+            create_ctl(hwnd, "BUTTON", "Выполнить обновление", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, ID_EXEC, [16, 214, 510, 38], state.btn_font);
+        }
+        WM_DRAWITEM => {
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            let main_hwnd = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+            if !main_hwnd.is_null() {
+                let state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
+                match item.CtlID as usize {
+                    ID_REP_BROWSE | ID_CFG_BROWSE => {
+                        draw_flat_button(item, COL_BTN_DARK, COL_BTN_HOVER, COL_TEXT, state.btn_font);
+                        return 1;
+                    }
+                    ID_EXEC => {
+                        draw_flat_button(item, COL_ACCENT_GREEN, 0x8fd4ab, COL_DARK_INK, state.btn_font);
+                        return 1;
+                    }
+                    _ => {}
+                }
+            }
         }
         WM_COMMAND => {
             let main_hwnd = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
@@ -626,13 +716,22 @@ unsafe extern "system" fn proxy_dlg_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPA
                 _ => {}
             }
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+        WM_CTLCOLORSTATIC => {
             let main_hwnd = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
             if !main_hwnd.is_null() {
                 let state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
-                SetBkColor(w as HDC, 0x241e1e);
-                SetTextColor(w as HDC, 0xc0b2ab);
-                return state.input_brush as isize;
+                SetBkColor(w as HDC, COL_WINDOW_BG);
+                SetTextColor(w as HDC, COL_TEXT);
+                return state.bg_brush as isize;
+            }
+        }
+        WM_CTLCOLOREDIT => {
+            let main_hwnd = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+            if !main_hwnd.is_null() {
+                let state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
+                SetBkColor(w as HDC, COL_PANEL_BG);
+                SetTextColor(w as HDC, COL_TEXT);
+                return state.panel_brush as isize;
             }
         }
         WM_CLOSE => {
@@ -652,10 +751,12 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 manual_edit: null_mut(),
                 run_sel_btn: null_mut(),
                 log_edit: null_mut(),
-                bg_brush: CreateSolidBrush(0x241e1e),
-                input_brush: CreateSolidBrush(0x342c28),
-                log_brush: CreateSolidBrush(0x1f1a18),
+                bg_brush: CreateSolidBrush(COL_WINDOW_BG),
+                panel_brush: CreateSolidBrush(COL_PANEL_BG),
+                log_brush: CreateSolidBrush(COL_LOG_BG),
                 ui_font: CreateFontW(-15, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, DEFAULT_QUALITY as u32, 0, wide("Segoe UI").as_ptr()),
+                title_font: CreateFontW(-17, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, DEFAULT_QUALITY as u32, 0, wide("Segoe UI").as_ptr()),
+                btn_font: CreateFontW(-14, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, DEFAULT_QUALITY as u32, 0, wide("Segoe UI").as_ptr()),
                 mono_font: CreateFontW(-14, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, DEFAULT_QUALITY as u32, 0, wide("Consolas").as_ptr()),
                 rx: None,
                 running: false,
@@ -664,50 +765,26 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             SetWindowLongPtrW(hwnd, 0, state_ptr as isize);
             let s = &mut *state_ptr;
 
-            s.list_hwnd = create_ctl(
-                hwnd,
-                "LISTBOX",
-                "",
-                (LBS_NOTIFY as u32) | WS_VSCROLL,
-                WS_EX_CLIENTEDGE,
-                IDC_LIST,
-                [12, 12, 706, 135],
-                s.ui_font,
-            );
+            let list_style = (LBS_NOTIFY as u32) | (LBS_OWNERDRAWFIXED as u32) | WS_VSCROLL | WS_TABSTOP;
+            s.list_hwnd = create_ctl(hwnd, "LISTBOX", "", list_style, WS_EX_CLIENTEDGE, IDC_LIST, [12, 42, 706, 126], s.ui_font);
+            SendMessageW(s.list_hwnd, LB_SETITEMHEIGHT, 0, 24);
 
-            s.manual_edit = create_ctl(
-                hwnd,
-                "EDIT",
-                "",
-                ES_AUTOHSCROLL as u32,
-                WS_EX_CLIENTEDGE,
-                IDC_MANUAL_EDIT,
-                [12, 156, 586, 28],
-                s.ui_font,
-            );
-            create_ctl(hwnd, "BUTTON", "Выполнить", BS_PUSHBUTTON as u32, 0, IDC_MANUAL_RUN, [606, 156, 112, 28], s.ui_font);
+            s.manual_edit = create_ctl(hwnd, "EDIT", "", (ES_AUTOHSCROLL as u32) | WS_TABSTOP, WS_EX_CLIENTEDGE, IDC_MANUAL_EDIT, [12, 178, 586, 30], s.ui_font);
+            create_ctl(hwnd, "BUTTON", "▶ Выполнить", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_MANUAL_RUN, [606, 178, 112, 30], s.btn_font);
 
-            s.run_sel_btn = create_ctl(hwnd, "BUTTON", "Запуск выбранной", BS_PUSHBUTTON as u32, 0, IDC_RUN_SELECTED, [12, 194, 226, 30], s.ui_font);
+            s.run_sel_btn = create_ctl(hwnd, "BUTTON", "▶ Запуск выбранной", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_RUN_SELECTED, [12, 218, 226, 32], s.btn_font);
             EnableWindow(s.run_sel_btn, 0);
-            create_ctl(hwnd, "BUTTON", "Релизы GitHub", BS_PUSHBUTTON as u32, 0, IDC_RELEASES, [246, 194, 226, 30], s.ui_font);
-            create_ctl(hwnd, "BUTTON", "Обновить прокси", BS_PUSHBUTTON as u32, 0, IDC_PROXY_BTN, [480, 194, 238, 30], s.ui_font);
+            create_ctl(hwnd, "BUTTON", "Релизы GitHub", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_RELEASES, [246, 218, 226, 32], s.btn_font);
+            create_ctl(hwnd, "BUTTON", "⚙ Обновить прокси", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_PROXY_BTN, [480, 218, 238, 32], s.btn_font);
 
-            s.log_edit = create_ctl(
-                hwnd,
-                "EDIT",
-                "",
-                ((ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32) | WS_VSCROLL,
-                WS_EX_CLIENTEDGE,
-                IDC_LOG_EDIT,
-                [12, 234, 706, 480],
-                s.mono_font,
-            );
+            let log_style = ((ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32) | WS_VSCROLL | WS_TABSTOP;
+            s.log_edit = create_ctl(hwnd, "EDIT", "", log_style, WS_EX_CLIENTEDGE, IDC_LOG_EDIT, [12, 260, 706, 464], s.mono_font);
 
-            create_ctl(hwnd, "BUTTON", "Отчет", BS_PUSHBUTTON as u32, 0, IDC_REPORT_BTN, [12, 724, 132, 32], s.ui_font);
-            create_ctl(hwnd, "BUTTON", "Папка", BS_PUSHBUTTON as u32, 0, IDC_FOLDER_BTN, [152, 724, 132, 32], s.ui_font);
-            create_ctl(hwnd, "BUTTON", "Очистить", BS_PUSHBUTTON as u32, 0, IDC_CLEAR_BTN, [292, 724, 132, 32], s.ui_font);
-            create_ctl(hwnd, "BUTTON", "Добавить", BS_PUSHBUTTON as u32, 0, IDC_ADD_BTN, [432, 724, 136, 32], s.ui_font);
-            create_ctl(hwnd, "BUTTON", "Удалить", BS_PUSHBUTTON as u32, 0, IDC_DEL_BTN, [576, 724, 142, 32], s.ui_font);
+            create_ctl(hwnd, "BUTTON", "📄 Отчет", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_REPORT_BTN, [12, 734, 132, 34], s.btn_font);
+            create_ctl(hwnd, "BUTTON", "📁 Папка", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_FOLDER_BTN, [152, 734, 132, 34], s.btn_font);
+            create_ctl(hwnd, "BUTTON", "Очистить", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_CLEAR_BTN, [292, 734, 132, 34], s.btn_font);
+            create_ctl(hwnd, "BUTTON", "+ Добавить", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_ADD_BTN, [432, 734, 136, 34], s.btn_font);
+            create_ctl(hwnd, "BUTTON", "✕ Удалить", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_DEL_BTN, [576, 734, 142, 34], s.btn_font);
 
             s.load_commands();
             if !Path::new(EXE_PATH).exists() {
@@ -716,6 +793,68 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                     &format!("[ВНИМАНИЕ] Файл '{EXE_PATH}' не найден в текущей папке!\nПоложите его сюда для нормальной работы сканера.\n"),
                 );
             }
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            FillRect(dc, &client, CreateSolidBrush(COL_WINDOW_BG));
+
+            let old_font = SelectObject(dc, {
+                let p = GetWindowLongPtrW(hwnd, 0) as *const AppState;
+                if !p.is_null() { (*p).title_font } else { null_mut() }
+            });
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, COL_ACCENT_BLUE);
+            let mut title_rect = RECT { left: 12, top: 8, right: client.right - 12, bottom: 36 };
+            let title = wide("Панель управления Warpscout");
+            DrawTextW(dc, title.as_ptr(), -1, &mut title_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, old_font);
+            EndPaint(hwnd, &ps);
+        }
+        WM_DRAWITEM => {
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            let state_ptr = GetWindowLongPtrW(hwnd, 0) as *const AppState;
+            if state_ptr.is_null() {
+                return 0;
+            }
+            let s = &*state_ptr;
+
+            if item.CtlID as usize == IDC_LIST {
+                let selected = item.itemState & ODS_SELECTED != 0;
+                let row_bg = if selected { COL_ACCENT_BLUE } else { COL_PANEL_BG };
+                let row_fg = if selected { COL_DARK_INK } else { COL_TEXT };
+
+                let brush = CreateSolidBrush(row_bg);
+                FillRect(item.hDC, &item.rcItem, brush);
+                DeleteObject(brush);
+
+                if (item.itemID as usize) < s.commands.len() {
+                    let label = format!("• {}", s.commands[item.itemID as usize].name);
+                    let wlabel = wide(&label);
+                    let old_font = SelectObject(item.hDC, s.ui_font);
+                    SetBkMode(item.hDC, TRANSPARENT as i32);
+                    SetTextColor(item.hDC, row_fg);
+                    let mut r = item.rcItem;
+                    r.left += 10;
+                    DrawTextW(item.hDC, wlabel.as_ptr(), -1, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    SelectObject(item.hDC, old_font);
+                }
+                return 1;
+            }
+
+            match item.CtlID as usize {
+                IDC_MANUAL_RUN => draw_flat_button(item, COL_ACCENT_BLUE, 0xf7c582, COL_DARK_INK, s.btn_font),
+                IDC_RUN_SELECTED => draw_flat_button(item, COL_ACCENT_GOLD, 0x99d1f0, COL_DARK_INK, s.btn_font),
+                IDC_RELEASES => draw_flat_button(item, COL_BTN_DARK, COL_BTN_HOVER, COL_TEXT, s.btn_font),
+                IDC_PROXY_BTN => draw_flat_button(item, COL_ACCENT_CYAN, 0xd6ca6d, COL_DARK_INK, s.btn_font),
+                IDC_REPORT_BTN => draw_flat_button(item, COL_ACCENT_GREEN, 0x8fd4ab, COL_DARK_INK, s.btn_font),
+                IDC_FOLDER_BTN | IDC_CLEAR_BTN | IDC_ADD_BTN => draw_flat_button(item, COL_BTN_DARK, COL_BTN_HOVER, COL_TEXT, s.btn_font),
+                IDC_DEL_BTN => draw_flat_button(item, COL_ACCENT_RED, 0x8f86f0, 0xffffff, s.btn_font),
+                _ => return 0,
+            }
+            return 1;
         }
         WM_TIMER => {
             if w == TIMER_POLL {
@@ -741,6 +880,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                         let cmd = &s.commands[idx as usize];
                         if !s.running {
                             EnableWindow(s.run_sel_btn, 1);
+                            InvalidateRect(s.run_sel_btn, null(), 0);
                         }
                         set_win_text(s.log_edit, "");
                         append_log_text(
@@ -867,6 +1007,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                             s.save_commands();
                             s.refresh_list();
                             EnableWindow(s.run_sel_btn, 0);
+                            InvalidateRect(s.run_sel_btn, null(), 0);
                             set_win_text(s.log_edit, "");
                         }
                     }
@@ -874,27 +1015,27 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 _ => {}
             }
         }
-        WM_CTLCOLORSTATIC => {
+        WM_CTLCOLORLISTBOX => {
+            let state_ptr = GetWindowLongPtrW(hwnd, 0) as *const AppState;
+            if !state_ptr.is_null() {
+                let s = &*state_ptr;
+                SetBkColor(w as HDC, COL_PANEL_BG);
+                SetTextColor(w as HDC, COL_TEXT);
+                return s.panel_brush as isize;
+            }
+        }
+        WM_CTLCOLOREDIT => {
             let state_ptr = GetWindowLongPtrW(hwnd, 0) as *const AppState;
             if !state_ptr.is_null() {
                 let s = &*state_ptr;
                 if (l as HWND) == s.log_edit {
-                    SetBkColor(w as HDC, 0x181a1f);
-                    SetTextColor(w as HDC, 0x79c398);
+                    SetBkColor(w as HDC, COL_LOG_BG);
+                    SetTextColor(w as HDC, COL_ACCENT_GREEN);
                     return s.log_brush as isize;
                 }
-                SetBkColor(w as HDC, 0x241e1e);
-                SetTextColor(w as HDC, 0xc0b2ab);
-                return s.bg_brush as isize;
-            }
-        }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            let state_ptr = GetWindowLongPtrW(hwnd, 0) as *const AppState;
-            if !state_ptr.is_null() {
-                let s = &*state_ptr;
-                SetBkColor(w as HDC, 0x282c34);
-                SetTextColor(w as HDC, 0xc0b2ab);
-                return s.input_brush as isize;
+                SetBkColor(w as HDC, COL_PANEL_BG);
+                SetTextColor(w as HDC, COL_TEXT);
+                return s.panel_brush as isize;
             }
         }
         WM_DESTROY => {
@@ -902,9 +1043,11 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             if !state_ptr.is_null() {
                 let s = Box::from_raw(state_ptr);
                 DeleteObject(s.bg_brush);
-                DeleteObject(s.input_brush);
+                DeleteObject(s.panel_brush);
                 DeleteObject(s.log_brush);
                 DeleteObject(s.ui_font);
+                DeleteObject(s.title_font);
+                DeleteObject(s.btn_font);
                 DeleteObject(s.mono_font);
             }
             PostQuitMessage(0);
@@ -924,7 +1067,7 @@ fn main() {
             hInstance: instance,
             hIcon: LoadIconW(instance, 1usize as _),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: CreateSolidBrush(0x241e1e),
+            hbrBackground: CreateSolidBrush(COL_WINDOW_BG),
             lpszClassName: cls.as_ptr(),
             ..zeroed()
         };
@@ -937,10 +1080,10 @@ fn main() {
             cls.as_ptr(),
             wide("Панель управления Warpscout").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            (GetSystemMetrics(SM_CXSCREEN) - 735) / 2,
-            (GetSystemMetrics(SM_CYSCREEN) - 810) / 2,
-            735,
-            810,
+            (GetSystemMetrics(SM_CXSCREEN) - 742) / 2,
+            (GetSystemMetrics(SM_CYSCREEN) - 815) / 2,
+            742,
+            815,
             null_mut(),
             null_mut(),
             instance,
