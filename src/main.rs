@@ -14,8 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::Controls_Dialogs::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -172,16 +172,30 @@ impl AppState {
             let mut cmd = Command::new(EXE_PATH);
             cmd.args(&args)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::STDOUT)
+                .stderr(Stdio::piped())
                 .creation_flags(CREATE_NO_WINDOW);
 
             match cmd.spawn() {
                 Ok(mut child) => {
+                    let tx_err = tx.clone();
+                    let err_handle = child.stderr.take().map(|stderr| {
+                        thread::spawn(move || {
+                            let reader = BufReader::new(stderr);
+                            for line in reader.lines().map_while(Result::ok) {
+                                let _ = tx_err.send(format!("{line}\n"));
+                            }
+                        })
+                    });
+
                     if let Some(stdout) = child.stdout.take() {
                         let reader = BufReader::new(stdout);
                         for line in reader.lines().map_while(Result::ok) {
                             let _ = tx.send(format!("{line}\n"));
                         }
+                    }
+
+                    if let Some(h) = err_handle {
+                        let _ = h.join();
                     }
                     let _ = child.wait();
                 }
@@ -652,7 +666,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 hwnd,
                 "LISTBOX",
                 "",
-                (LBS_NOTIFY | WS_VSCROLL) as u32,
+                (LBS_NOTIFY as u32) | WS_VSCROLL,
                 WS_EX_CLIENTEDGE,
                 IDC_LIST,
                 [12, 12, 706, 135],
@@ -680,7 +694,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 hwnd,
                 "EDIT",
                 "",
-                (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL) as u32,
+                ((ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32) | WS_VSCROLL,
                 WS_EX_CLIENTEDGE,
                 IDC_LOG_EDIT,
                 [12, 234, 706, 480],
