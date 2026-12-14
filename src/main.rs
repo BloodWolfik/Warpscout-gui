@@ -872,6 +872,14 @@ unsafe fn update_proxies_logic(
         let mut i = 0usize;
         while i < config_lines.len() {
             let line = config_lines[i];
+            let trimmed_comment = line.trim();
+            if trimmed_comment == "# ── НОВЫЕ УЗЛЫ ИЗ WARPSCOUT ──"
+                || trimmed_comment == "# ── 🤖 НОВЫЕ РОБОТЫ ИЗ WARPSCOUT ──"
+            {
+                i += 1;
+                continue;
+            }
+
             if let Some(addr) = extract_robot_addr(line) {
                 let should_remove = clean_mode || addresses.contains(&addr);
                 if should_remove {
@@ -895,7 +903,6 @@ unsafe fn update_proxies_logic(
         }
 
         let mut block = Vec::new();
-        block.push(format!("{indent_spaces}  # ── НОВЫЕ УЗЛЫ ИЗ WARPSCOUT ──"));
         for addr in &new_addresses {
             let (ip, port) = addr.split_once(':').ok_or_else(|| "Неверный формат IP:PORT".to_string())?;
             block.push(format!("{indent_spaces}- name: \"[🤖] {addr}\""));
