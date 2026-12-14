@@ -217,6 +217,7 @@ struct AppState {
     rx: Option<Receiver<String>>,
     running: bool,
     downloading: bool,
+    open_picker_after_proxy: Option<String>,
 }
 
 impl AppState {
@@ -711,15 +712,22 @@ unsafe extern "system" fn filter_picker_proc(hwnd: HWND, msg: u32, w: WPARAM, l:
 }
 
 unsafe fn open_filter_group_picker(owner: HWND, main_hwnd: HWND, config_file: &str) {
+    let main_state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
     let Ok(content) = fs::read_to_string(config_file) else {
+        append_log_text(main_state.log_edit, "[ОШИБКА] Не удалось прочитать конфиг для проверки filter:.\n");
         return;
     };
     let candidates = find_groups_missing_robot_filter(&content);
     if candidates.is_empty() {
+        append_log_text(main_state.log_edit, "[INFO] В proxy-groups не найдено строк filter: без эмодзи 🤖.\n");
         return;
     }
 
-    let main_state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
+    append_log_text(
+        main_state.log_edit,
+        &format!("[INFO] Найдено групп без 🤖 в filter: {}.\n", candidates.len()),
+    );
+
     let rows = candidates.len() as i32;
     let client_h = 36 + rows * 25 + 10 + 34 + 16;
     let frame_h = GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYFRAME) * 2;
@@ -1209,10 +1217,10 @@ unsafe extern "system" fn proxy_dlg_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPA
                     let clean = SendMessageW(GetDlgItem(hwnd, ID_CHK_CLEAN as i32), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     let append = SendMessageW(GetDlgItem(hwnd, ID_CHK_APPEND as i32), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     save_last_config(&cfg);
-                    let state = &*(GetWindowLongPtrW(main_hwnd, 0) as *const AppState);
+                    let state = &mut *(GetWindowLongPtrW(main_hwnd, 0) as *mut AppState);
                     let ok = update_proxies_logic(state.log_edit, &rep, &cfg, clean, append);
                     if ok {
-                        open_filter_group_picker(hwnd, main_hwnd, &cfg);
+                        state.open_picker_after_proxy = Some(cfg);
                     }
                     DestroyWindow(hwnd);
                 }
@@ -1265,6 +1273,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 rx: None,
                 running: false,
                 downloading: false,
+                open_picker_after_proxy: None,
             });
             let state_ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, 0, state_ptr as isize);
@@ -1426,6 +1435,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                     s.start_download(hwnd);
                 }
                 IDC_PROXY_BTN => {
+                    s.open_picker_after_proxy = None;
                     let cls = wide("WarpscoutProxyDlg");
                     let wc = WNDCLASSW {
                         lpfnWndProc: Some(proxy_dlg_proc),
@@ -1458,6 +1468,11 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                     }
                     EnableWindow(hwnd, 1);
                     SetActiveWindow(hwnd);
+
+                    let pending_cfg = (*state_ptr).open_picker_after_proxy.take();
+                    if let Some(cfg) = pending_cfg {
+                        open_filter_group_picker(hwnd, hwnd, &cfg);
+                    }
                 }
                 IDC_REPORT_BTN => {
                     if let Some(latest) = find_latest_report() {
