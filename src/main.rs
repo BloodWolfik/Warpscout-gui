@@ -30,6 +30,7 @@ const IDC_MANUAL_RUN: usize = 1003;
 const IDC_RUN_SELECTED: usize = 1004;
 const IDC_RELEASES: usize = 1005;
 const IDC_PROXY_BTN: usize = 1006;
+const IDC_DOWNLOAD_BTN: usize = 1013;
 const IDC_LOG_EDIT: usize = 1007;
 const IDC_REPORT_BTN: usize = 1008;
 const IDC_FOLDER_BTN: usize = 1009;
@@ -110,11 +111,84 @@ unsafe fn append_log_text(edit: HWND, text: &str) {
     SendMessageW(edit, WM_VSCROLL, SB_BOTTOM as usize, 0);
 }
 
+fn download_and_extract_warpscout(tx: std::sync::mpsc::Sender<String>) {
+    let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$headers = @{ 'User-Agent' = 'Warpscout-GUI' }
+$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/vernette/warpscout/releases/latest' -Headers $headers
+$asset = $rel.assets | Where-Object {
+    $_.name -match '(?i)(win|windows).*(amd64|x86_64|64)' -and $_.name -match '(?i)\.(zip|exe)$'
+} | Select-Object -First 1
+
+if (-not $asset) {
+    throw "Не найден подходящий Windows-файл в последнем релизе ($($rel.tag_name))."
+}
+
+Write-Output "[INFO] Найден файл: $($asset.name) (релиз $($rel.tag_name))"
+$workDir = (Get-Location).Path
+$tmpFile = Join-Path $workDir "_warpscout_dl_tmp"
+
+if ($asset.name -match '(?i)\.zip$') {
+    $zipPath = "$tmpFile.zip"
+    $extractDir = Join-Path $workDir "_warpscout_extract_tmp"
+    if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+    if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+
+    Write-Output "[INFO] Скачивание архива..."
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers $headers
+
+    Write-Output "[INFO] Распаковка..."
+    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+    $foundExe = Get-ChildItem -Path $extractDir -Filter "warpscout.exe" -Recurse | Select-Object -First 1
+    if (-not $foundExe) {
+        throw "В архиве не найден warpscout.exe."
+    }
+    Copy-Item -Path $foundExe.FullName -Destination (Join-Path $workDir "warpscout.exe") -Force
+    Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+    Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+} else {
+    Write-Output "[INFO] Скачивание warpscout.exe..."
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile (Join-Path $workDir "warpscout.exe") -Headers $headers
+}
+
+Write-Output "[OK] warpscout.exe успешно скачан и готов к работе!"
+"#;
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if let Some(stdout) = child.stdout.take() {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    let _ = tx.send(format!("{line}\n"));
+                }
+            }
+            if let Some(stderr) = child.stderr.take() {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let _ = tx.send(format!("[ОШИБКА] {line}\n"));
+                }
+            }
+            let _ = child.wait();
+        }
+        Err(e) => {
+            let _ = tx.send(format!("[ОШИБКА] Не удалось запустить PowerShell: {e}\n"));
+        }
+    }
+}
+
 struct AppState {
     commands: Vec<CommandItem>,
     list_hwnd: HWND,
     manual_edit: HWND,
     run_sel_btn: HWND,
+    download_btn: HWND,
     log_edit: HWND,
     bg_brush: HBRUSH,
     panel_brush: HBRUSH,
@@ -125,6 +199,7 @@ struct AppState {
     mono_font: HFONT,
     rx: Option<Receiver<String>>,
     running: bool,
+    downloading: bool,
 }
 
 impl AppState {
@@ -160,15 +235,42 @@ impl AppState {
         }
     }
 
+    unsafe fn start_download(&mut self, hwnd: HWND) {
+        if self.downloading || self.running {
+            MessageBoxW(
+                hwnd,
+                wide("Операция уже выполняется.").as_ptr(),
+                wide("Warpscout").as_ptr(),
+                MB_ICONWARNING | MB_OK,
+            );
+            return;
+        }
+
+        self.downloading = true;
+        EnableWindow(self.download_btn, 0);
+        InvalidateRect(self.download_btn, null(), 0);
+        set_win_text(self.log_edit, "");
+        append_log_text(self.log_edit, "[INFO] Проверка последнего релиза warpscout на GitHub...\n");
+
+        let (tx, rx) = mpsc::channel::<String>();
+        self.rx = Some(rx);
+        SetTimer(hwnd, TIMER_POLL, 60, None);
+
+        thread::spawn(move || {
+            download_and_extract_warpscout(tx.clone());
+            let _ = tx.send("__DONE__".to_string());
+        });
+    }
+
     unsafe fn start_process(&mut self, hwnd: HWND, params: &str) {
-        if self.running {
+        if self.running || self.downloading {
             MessageBoxW(hwnd, wide("Процесс уже выполняется.").as_ptr(), wide("Warpscout").as_ptr(), MB_ICONWARNING | MB_OK);
             return;
         }
         if !Path::new(EXE_PATH).exists() {
             MessageBoxW(
                 hwnd,
-                wide(&format!("Файл {EXE_PATH} не найден в текущей папке!")).as_ptr(),
+                wide(&format!("Файл {EXE_PATH} не найден в текущей папке! Нажмите «Скачать warpscout» или положите файл вручную.")).as_ptr(),
                 wide("Ошибка").as_ptr(),
                 MB_ICONERROR | MB_OK,
             );
@@ -240,11 +342,19 @@ impl AppState {
         if finished {
             KillTimer(hwnd, TIMER_POLL);
             self.rx = None;
+            let was_running = self.running;
             self.running = false;
-            append_log_text(self.log_edit, "\n[OK] Процесс завершен!\n");
+            self.downloading = false;
+
+            if was_running {
+                append_log_text(self.log_edit, "\n[OK] Процесс завершен!\n");
+            }
             let sel = SendMessageW(self.list_hwnd, LB_GETCURSEL, 0, 0);
             EnableWindow(self.run_sel_btn, if sel >= 0 { 1 } else { 0 });
             InvalidateRect(self.run_sel_btn, null(), 0);
+
+            EnableWindow(self.download_btn, 1);
+            InvalidateRect(self.download_btn, null(), 0);
         }
     }
 }
@@ -760,6 +870,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 list_hwnd: null_mut(),
                 manual_edit: null_mut(),
                 run_sel_btn: null_mut(),
+                download_btn: null_mut(),
                 log_edit: null_mut(),
                 bg_brush: CreateSolidBrush(COL_WINDOW_BG),
                 panel_brush: CreateSolidBrush(COL_PANEL_BG),
@@ -770,6 +881,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 mono_font: CreateFontW(-14, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, DEFAULT_QUALITY as u32, 0, wide("Consolas").as_ptr()),
                 rx: None,
                 running: false,
+                downloading: false,
             });
             let state_ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, 0, state_ptr as isize);
@@ -782,10 +894,11 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             s.manual_edit = create_ctl(hwnd, "EDIT", "", (ES_AUTOHSCROLL as u32) | WS_TABSTOP, WS_EX_CLIENTEDGE, IDC_MANUAL_EDIT, [12, 178, 586, 30], s.ui_font);
             create_ctl(hwnd, "BUTTON", "▶ Выполнить", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_MANUAL_RUN, [606, 178, 112, 30], s.btn_font);
 
-            s.run_sel_btn = create_ctl(hwnd, "BUTTON", "▶ Запуск выбранной", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_RUN_SELECTED, [12, 218, 226, 32], s.btn_font);
+            s.run_sel_btn = create_ctl(hwnd, "BUTTON", "▶ Запуск выбранной", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_RUN_SELECTED, [12, 218, 182, 32], s.btn_font);
             EnableWindow(s.run_sel_btn, 0);
-            create_ctl(hwnd, "BUTTON", "Релизы GitHub", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_RELEASES, [246, 218, 226, 32], s.btn_font);
-            create_ctl(hwnd, "BUTTON", "⚙ Обновить прокси", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_PROXY_BTN, [480, 218, 238, 32], s.btn_font);
+            create_ctl(hwnd, "BUTTON", "Релизы GitHub", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_RELEASES, [202, 218, 164, 32], s.btn_font);
+            create_ctl(hwnd, "BUTTON", "⚙ Обновить прокси", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_PROXY_BTN, [374, 218, 180, 32], s.btn_font);
+            s.download_btn = create_ctl(hwnd, "BUTTON", "⬇ Скачать warpscout", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_DOWNLOAD_BTN, [562, 218, 156, 32], s.btn_font);
 
             let log_style = ((ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32) | WS_VSCROLL | WS_TABSTOP;
             s.log_edit = create_ctl(hwnd, "EDIT", "", log_style, WS_EX_CLIENTEDGE, IDC_LOG_EDIT, [12, 260, 706, 464], s.mono_font);
@@ -800,7 +913,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             if !Path::new(EXE_PATH).exists() {
                 append_log_text(
                     s.log_edit,
-                    &format!("[ВНИМАНИЕ] Файл '{EXE_PATH}' не найден в текущей папке!\nПоложите его сюда для нормальной работы сканера.\n"),
+                    &format!("[ВНИМАНИЕ] Файл '{EXE_PATH}' не найден в текущей папке!\nНажмите «Скачать warpscout» для загрузки или положите файл вручную.\n"),
                 );
             }
         }
@@ -866,6 +979,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 IDC_RUN_SELECTED => draw_flat_button(item, COL_ACCENT_GOLD, 0x99d1f0, COL_DARK_INK, s.btn_font),
                 IDC_RELEASES => draw_flat_button(item, COL_BTN_DARK, COL_BTN_HOVER, COL_TEXT, s.btn_font),
                 IDC_PROXY_BTN => draw_flat_button(item, COL_ACCENT_CYAN, 0xd6ca6d, COL_DARK_INK, s.btn_font),
+                IDC_DOWNLOAD_BTN => draw_flat_button(item, COL_ACCENT_GREEN, 0x8fd4ab, COL_DARK_INK, s.btn_font),
                 IDC_REPORT_BTN => draw_flat_button(item, COL_ACCENT_GREEN, 0x8fd4ab, COL_DARK_INK, s.btn_font),
                 IDC_FOLDER_BTN | IDC_CLEAR_BTN | IDC_ADD_BTN => draw_flat_button(item, COL_BTN_DARK, COL_BTN_HOVER, COL_TEXT, s.btn_font),
                 IDC_DEL_BTN => draw_flat_button(item, COL_ACCENT_RED, 0x8f86f0, 0xffffff, s.btn_font),
@@ -895,7 +1009,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                     let idx = SendMessageW(s.list_hwnd, LB_GETCURSEL, 0, 0) as isize;
                     if idx >= 0 && (idx as usize) < s.commands.len() {
                         let cmd = &s.commands[idx as usize];
-                        if !s.running {
+                        if !s.running && !s.downloading {
                             EnableWindow(s.run_sel_btn, 1);
                             InvalidateRect(s.run_sel_btn, null(), 0);
                         }
@@ -924,6 +1038,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 }
                 IDC_RELEASES => {
                     ShellExecuteW(hwnd, wide("open").as_ptr(), wide("https://github.com/vernette/warpscout/releases").as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
+                IDC_DOWNLOAD_BTN => {
+                    s.start_download(hwnd);
                 }
                 IDC_PROXY_BTN => {
                     let cls = wide("WarpscoutProxyDlg");
