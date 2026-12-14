@@ -6,7 +6,7 @@
   <details>
 <summary>Показать скриншот интерфейса</summary>
 
-![Панель управления Warpscout](screenshot.png)
+![Панель управления Warpscout](GUI.jpg)
 
 </details>
 
