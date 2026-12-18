@@ -32,6 +32,7 @@ const IDC_RUN_SELECTED: usize = 1004;
 const IDC_RELEASES: usize = 1005;
 const IDC_PROXY_BTN: usize = 1006;
 const IDC_DOWNLOAD_BTN: usize = 1013;
+const IDC_PROTON_MERGE_BTN: usize = 1014;
 const IDC_LOG_EDIT: usize = 1007;
 const IDC_REPORT_BTN: usize = 1008;
 const IDC_FOLDER_BTN: usize = 1009;
@@ -56,6 +57,21 @@ const COL_ACCENT_RED: u32 = 0x756ce0;
 const COL_BTN_DARK: u32 = 0x4b3f3a;
 const COL_BTN_HOVER: u32 = 0x63524b;
 const COL_DARK_INK: u32 = 0x241e1e;
+
+const WARP_PROTON_BLOCK: &str = "\
+# ===== ОБЩАЯ ЧАСТЬ ДЛЯ Proton =====  \n\
+warp-proton: &warp-proton\n\
+  type: wireguard  \n\
+  ip: 10.2.0.2/32\n\
+  ipv6: 2a07:b944::2:2/128\n\
+  allowed-ips: ['0.0.0.0/0', '::/0']\n\
+  udp: true\n\
+  mtu: 1420\n\
+  remote-dns-resolve: true\n\
+  persistent-keepalive: 25\n\
+  dns: [10.2.0.1, 2a07:b944::2:1]\n\
+  amnezia-wg-option:\n\
+    i1: <b 0xc400000001015c000040570b2e25e1a2fb2e1d5cf2bfdaeb0ca79c3255f6384628e6e6c22adb43440db63fa1d26ad16120d9cbdbf0dc2f7a8eb3525561b193c6b6a0ef44e8d118c3b04a3ae880c081a9b9e97321315915787938abd8b925506b830d>\n\n";
 
 #[derive(Serialize, Deserialize, Clone)]
 struct CommandItem {
@@ -411,6 +427,193 @@ fn save_last_config(path: &str) {
     let data = SettingsData { last_config: path.to_string() };
     if let Ok(json) = serde_json::to_string_pretty(&data) {
         let _ = fs::write(SETTINGS_FILE, json);
+    }
+}
+
+fn extract_proton_entries(yaml_text: &str) -> Vec<(String, String, String, String, String)> {
+    let mut entries = Vec::new();
+    let mut in_proxies = false;
+    let mut cur: Option<(String, String, String, String, String)> = None;
+
+    for raw in yaml_text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+
+        if indent == 0 && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            in_proxies = trimmed.starts_with("proxies:");
+            if !in_proxies {
+                break;
+            }
+            continue;
+        }
+        if !in_proxies {
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("- name:") {
+            if let Some(item) = cur.take() {
+                entries.push(item);
+            }
+            let name = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+            cur = Some((name, String::new(), String::new(), String::new(), String::new()));
+        } else if let Some(ref mut item) = cur {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                match k.trim() {
+                    "server" => item.1 = val,
+                    "port" => item.2 = val,
+                    "private-key" => item.3 = val,
+                    "public-key" => item.4 = val,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(item) = cur {
+        entries.push(item);
+    }
+    entries
+}
+
+fn remove_section_block(text: &mut String, start_marker: &str, stop_markers: &[&str]) {
+    let Some(start) = text.find(start_marker) else {
+        return;
+    };
+    let after_start = start + start_marker.len();
+    let mut end = text.len();
+    for marker in stop_markers {
+        if let Some(pos) = text[after_start..].find(marker) {
+            let cand = after_start + pos;
+            if cand < end {
+                end = cand;
+            }
+        }
+    }
+    text.replace_range(start..end, "");
+}
+
+unsafe fn merge_proton_into_clash(hwnd: HWND, log_edit: HWND, config_file: &str) {
+    if config_file.is_empty() || !Path::new(config_file).exists() {
+        append_log_text(log_edit, "[ОШИБКА] Целевой конфиг Clash не найден.\n");
+        return;
+    }
+
+    let Some(proton_path) = open_file_dialog(
+        hwnd,
+        "Выберите файл ProtonVPN (YAML)",
+        "YAML Files (*.yaml;*.yml)\0*.yaml;*.yml\0All Files (*.*)\0*.*\0",
+    ) else {
+        return;
+    };
+
+    let proton_text = match fs::read_to_string(&proton_path) {
+        Ok(t) => t,
+        Err(e) => {
+            append_log_text(log_edit, &format!("[ОШИБКА] Не удалось прочитать Proton YAML: {e}\n"));
+            return;
+        }
+    };
+
+    let entries = extract_proton_entries(&proton_text);
+    if entries.is_empty() {
+        append_log_text(log_edit, "[ОШИБКА] В файле Proton не найдено прокси.\n");
+        return;
+    }
+
+    let mut tgt_text = match fs::read_to_string(config_file) {
+        Ok(t) => t,
+        Err(e) => {
+            append_log_text(log_edit, &format!("[ОШИБКА] Не удалось прочитать конфиг Clash: {e}\n"));
+            return;
+        }
+    };
+
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let backup_file = format!("{config_file}.proton-bak-{stamp}");
+    if let Err(e) = fs::copy(config_file, &backup_file) {
+        append_log_text(log_edit, &format!("[ОШИБКА] Не удалось создать бэкап: {e}\n"));
+        return;
+    }
+
+    let has_proton = tgt_text.contains("# ===== Proton ПРОКСИ =====") || tgt_text.contains("warp-proton:");
+    if has_proton {
+        let choice = MessageBoxW(
+            hwnd,
+            wide("В конфиге уже есть Proton.\n\nДа — ЗАМЕНИТЬ старые блоки\nНет — ДОБАВИТЬ к существующим").as_ptr(),
+            wide("Секция Proton найдена").as_ptr(),
+            MB_YESNOCANCEL | MB_ICONQUESTION,
+        );
+        if choice == IDCANCEL {
+            return;
+        }
+        if choice == IDYES {
+            remove_section_block(
+                &mut tgt_text,
+                "# ===== ОБЩАЯ ЧАСТЬ ДЛЯ Proton =====",
+                &["\nproxies:", "\n# ==="],
+            );
+            remove_section_block(
+                &mut tgt_text,
+                "# ===== Proton ПРОКСИ =====",
+                &["\n# ===", "\nrule-providers:", "\nproxy-groups:"],
+            );
+        }
+    }
+
+    let mut block = String::from("# ===== Proton ПРОКСИ =====\n");
+    for (name, server, port, priv_key, pub_key) in &entries {
+        let clean = name.trim().replace("🇳🇱 ", "");
+        let final_name = if clean.starts_with("[🛡️]") {
+            clean
+        } else {
+            format!("[🛡️] 🇳🇱 {clean}")
+        };
+        block.push_str(&format!(
+            "- name: \"{final_name}\"\n  <<: *warp-proton\n  server: {server}\n  port: {port}\n  private-key: {priv_key}\n  public-key: {pub_key}\n\n"
+        ));
+    }
+
+    if !tgt_text.contains("warp-proton:") {
+        if let Some(pos) = tgt_text.find("\nproxies:") {
+            tgt_text.insert_str(pos + 1, WARP_PROTON_BLOCK);
+        } else if tgt_text.starts_with("proxies:") {
+            tgt_text.insert_str(0, WARP_PROTON_BLOCK);
+        }
+    }
+
+    let insert_pos = [
+        "\n# === BEGIN RULE-PROVIDERS",
+        "\n# === BEGIN PROXY-GROUPS",
+        "\nrule-providers:",
+        "\nproxy-groups:",
+    ]
+    .iter()
+    .filter_map(|m| tgt_text.find(m))
+    .min()
+    .map(|p| p + 1)
+    .unwrap_or(tgt_text.len());
+
+    tgt_text.insert_str(insert_pos, &format!("{block}\n"));
+
+    match fs::write(config_file, tgt_text) {
+        Ok(_) => {
+            let bname = Path::new(&backup_file)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&backup_file);
+            append_log_text(
+                log_edit,
+                &format!(
+                    "[OK] Proton-прокси ({}) объединены с конфигом Clash.\nБэкап сохранен: {bname}\n",
+                    entries.len()
+                ),
+            );
+        }
+        Err(e) => {
+            let _ = fs::copy(&backup_file, config_file);
+            append_log_text(log_edit, &format!("[ОТКАТ] Запись не удалась, конфиг восстановлен: {e}\n"));
+        }
     }
 }
 
@@ -1367,11 +1570,12 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             s.manual_edit = create_ctl(hwnd, "EDIT", "", (ES_AUTOHSCROLL as u32) | WS_TABSTOP, WS_EX_CLIENTEDGE, IDC_MANUAL_EDIT, [12, 178, 586, 30], s.ui_font);
             create_ctl(hwnd, "BUTTON", "▶ Выполнить", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_MANUAL_RUN, [606, 178, 112, 30], s.btn_font);
 
-            s.run_sel_btn = create_ctl(hwnd, "BUTTON", "▶ Запуск выбранной", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_RUN_SELECTED, [12, 218, 182, 32], s.btn_font);
+            s.run_sel_btn = create_ctl(hwnd, "BUTTON", "▶ Запуск", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_RUN_SELECTED, [12, 218, 118, 32], s.btn_font);
             EnableWindow(s.run_sel_btn, 0);
-            create_ctl(hwnd, "BUTTON", "Релизы GitHub", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_RELEASES, [202, 218, 164, 32], s.btn_font);
-            create_ctl(hwnd, "BUTTON", "⚙ Обновить прокси", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_PROXY_BTN, [374, 218, 180, 32], s.btn_font);
-            s.download_btn = create_ctl(hwnd, "BUTTON", "⬇ Скачать warpscout", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_DOWNLOAD_BTN, [562, 218, 156, 32], s.btn_font);
+            create_ctl(hwnd, "BUTTON", "Релизы", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_RELEASES, [136, 218, 102, 32], s.btn_font);
+            create_ctl(hwnd, "BUTTON", "⚙ Прокси", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_PROXY_BTN, [244, 218, 126, 32], s.btn_font);
+            create_ctl(hwnd, "BUTTON", "⚡ Proton → Clash", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_PROTON_MERGE_BTN, [376, 218, 166, 32], s.btn_font);
+            s.download_btn = create_ctl(hwnd, "BUTTON", "⬇ Скачать", (BS_OWNERDRAW as u32) | WS_TABSTOP, 0, IDC_DOWNLOAD_BTN, [548, 218, 170, 32], s.btn_font);
 
             let log_style = ((ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32) | WS_VSCROLL | WS_TABSTOP;
             s.log_edit = create_ctl(hwnd, "EDIT", "", log_style, WS_EX_CLIENTEDGE, IDC_LOG_EDIT, [12, 260, 706, 464], s.mono_font);
@@ -1386,7 +1590,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             if !Path::new(EXE_PATH).exists() {
                 append_log_text(
                     s.log_edit,
-                    &format!("[ВНИМАНИЕ] Файл '{EXE_PATH}' не найден в текущей папке!\nНажмите «Скачать warpscout» для загрузки или положите файл вручную.\n"),
+                    &format!("[ВНИМАНИЕ] Файл '{EXE_PATH}' не найден в текущей папке!\nНажмите «Скачать» для загрузки или положите файл вручную.\n"),
                 );
             }
         }
@@ -1452,6 +1656,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 IDC_RUN_SELECTED => draw_flat_button(item, COL_ACCENT_GOLD, 0x99d1f0, COL_DARK_INK, s.btn_font),
                 IDC_RELEASES => draw_flat_button(item, COL_BTN_DARK, COL_BTN_HOVER, COL_TEXT, s.btn_font),
                 IDC_PROXY_BTN => draw_flat_button(item, COL_ACCENT_CYAN, 0xd6ca6d, COL_DARK_INK, s.btn_font),
+                IDC_PROTON_MERGE_BTN => draw_flat_button(item, COL_ACCENT_BLUE, 0xf7c582, COL_DARK_INK, s.btn_font),
                 IDC_DOWNLOAD_BTN => draw_flat_button(item, COL_ACCENT_GREEN, 0x8fd4ab, COL_DARK_INK, s.btn_font),
                 IDC_REPORT_BTN => draw_flat_button(item, COL_ACCENT_GREEN, 0x8fd4ab, COL_DARK_INK, s.btn_font),
                 IDC_FOLDER_BTN | IDC_CLEAR_BTN | IDC_ADD_BTN => draw_flat_button(item, COL_BTN_DARK, COL_BTN_HOVER, COL_TEXT, s.btn_font),
@@ -1514,6 +1719,22 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 }
                 IDC_DOWNLOAD_BTN => {
                     s.start_download(hwnd);
+                }
+                IDC_PROTON_MERGE_BTN => {
+                    let mut cfg = load_last_config();
+                    if cfg.is_empty() || !Path::new(&cfg).exists() {
+                        if let Some(picked) = open_file_dialog(
+                            hwnd,
+                            "Выберите целевой конфиг Clash (YAML)",
+                            "YAML Files (*.yaml;*.yml)\0*.yaml;*.yml\0All Files (*.*)\0*.*\0",
+                        ) {
+                            save_last_config(&picked);
+                            cfg = picked;
+                        } else {
+                            return 0;
+                        }
+                    }
+                    merge_proton_into_clash(hwnd, s.log_edit, &cfg);
                 }
                 IDC_PROXY_BTN => {
                     s.open_picker_after_proxy = None;
